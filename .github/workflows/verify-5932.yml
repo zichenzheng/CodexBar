@@ -1,0 +1,26 @@
+name: CodexBar 5932 fork regression diagnosis
+on:
+  push:
+    branches: ['verify/codexbar-5932-nested-907e98d9']
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 20
+      - name: Trace bounded sibling fixture in a disposable hosted checkout
+        run: |
+          set -eu
+          ls -d /Applications/Xcode*.app
+          if [ -d /Applications/Xcode_27.0.app ]; then export DEVELOPER_DIR=/Applications/Xcode_27.0.app/Contents/Developer; fi
+          git rev-parse HEAD^
+          git diff --name-only HEAD^ HEAD
+          swift --version
+          python3 .github/verify-5932.py
+          swift test -Xswiftc -gnone --disable-automatic-resolution --filter 'CostUsageForkBaselineReuseTests'
+
