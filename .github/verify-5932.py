@@ -1,0 +1,165 @@
+import json, os, subprocess, sys, sqlite3, tempfile, time, datetime, shutil, hashlib
+from pathlib import Path
+old,new,prerelease = map(lambda p: Path(p).resolve(), sys.argv[1:])
+today=datetime.datetime.now().astimezone().date()
+day2=today-datetime.timedelta(days=3)
+def ts(n,d=today):return f'{d}T00:00:{n:02d}Z'
+def meta(id,at,parent=None,d=today):
+    m={'id':id,'timestamp':ts(at,d)}
+    if parent: m['forked_from_id']=parent
+    return dict(type='session_meta',timestamp=m['timestamp'],payload=m)
+def token(n,at,d=today):
+    t=dict(input_tokens=n,cached_input_tokens=0,output_tokens=0)
+    return dict(type='event_msg',timestamp=ts(at,d),payload=dict(type='token_count', info=dict(model='gpt-5.4',total_token_usage=t)))
+def put(p,*rows):
+    p.parent.mkdir(exist_ok=True,parents=True)
+    with p.open('a') as f:
+        for row in rows: print(json.dumps(row,separators=(',',':')),file=f)
+def files(home):return home/'.codex'/'sessions'/today.strftime('%Y/%m/%d')
+def order(paths):
+    for i,p in enumerate(paths):
+        when=time.time()-10-i
+        os.utime(p,(when,when))
+def run(home,bin,label,narrow=False,refresh=False):
+    (home/'tmp').mkdir(exist_ok=True,parents=True)
+    env=dict(HOME=str(home),CFFIXED_USER_HOME=str(home),TMPDIR=str(home/'tmp')+'/',CODEX_HOME=str(home/'.codex'),CODEXBAR_DISABLE_KEYCHAIN_ACCESS='1',CODEXBAR_SUPPRESS_TEST_KEYCHAIN_ACCESS='1',TZ='UTC',PATH='/usr/bin:/bin:/usr/sbin:/sbin',LANG='en_US.UTF-8')
+    args=['/usr/bin/sandbox-exec','-p','(version 1)(allow default)(deny network-outbound)(deny network-inbound)',str(bin),'cost','--provider','codex','--provider-native-only','--format','json']
+    args+=['--days','1'] if narrow else ['--period','all']
+    if refresh: args+=['--refresh']
+    r=subprocess.run(args,cwd=home,env=env,text=True,capture_output=True,timeout=240)
+    if r.returncode:
+        print('CLI failed',label,r.returncode,r.stderr[-450:].replace(str(home),'<HOME>'));sys.exit(1)
+    data=json.loads(r.stdout)[0]
+    paths=list((home/'Library').glob('**/cost-usage.sqlite'))
+    assert len(paths)==1, ('isolated store count',len(paths))
+    db=sqlite3.connect(paths[0].as_uri()+'?mode=ro',uri=True)
+    assert db.execute('pragma quick_check').fetchone()[0]=='ok'
+    h=db.execute("select value from meta where key='parser_hash'").fetchone()[0]
+    flags=[json.loads(t[0]).get('catchUpPending') for t in db.execute('select payload from scan_metadata')]
+    total=db.execute('select sum(input_tokens+output_tokens),sum(request_count),sum(standard_input_tokens) from day_aggregates').fetchone()
+    offsets={k:[n,size,done] for k,n,size,done in db.execute('select session_id,parsed_bytes,size,scan_complete from files order by session_id')}
+    ledger={}
+    byFile={}
+    for id,path,blob in db.execute('select f.session_id,f.path,u.payload from files f join usage_rows u on f.id=u.file_id order by f.session_id,f.id,u.row_index'):
+        digest=hashlib.sha256(blob).hexdigest()
+        ledger.setdefault(id,[]).append(digest)
+        byFile.setdefault(Path(path).name,[]).append(digest)
+    if label=='two copies':print('rows per input file', {k:len(x) for k,x in byFile.items()})
+    pricing={id:[model,amount,requests,standard,priority,nanos] for id,model,amount,requests,standard,priority,nanos in db.execute('select f.session_id,a.model,sum(a.input_tokens),sum(a.request_count),sum(a.standard_input_tokens),sum(a.priority_input_tokens),sum(a.authoritative_cost_nanos) from file_day_aggregates a join files f on f.id=a.file_id group by f.session_id,a.model order by f.session_id')}
+    print('pricing',label,json.dumps(pricing),flush=True)
+    db.close()
+    print(json.dumps(dict(passName=label,parser=h,today=data.get('sessionTokens'),USD=data.get('sessionCostUSD'),ledger=total,offsets=offsets,rows={k:len(v) for k,v in ledger.items()},pending=flags,check='ok')),flush=True)
+    return data.get('sessionTokens'),data.get('sessionCostUSD'),offsets,ledger,total,flags,h,pricing,byFile
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp).resolve()
+    a,b,c=(files(root/'nested')/(n+'.jsonl') for n in ['parent','child','grandchild'])
+    put(a,meta('parent',0),token(100,1))
+    put(b,meta('child',1,'parent'),*(token(i*10+100,i+3) for i in range(1,17)))
+    put(c,meta('grandchild',20,'child'),token(280,21))
+    with c.open('ab') as f:
+        pad=b'{"type":"padding","text":"'+b'x'*65500+b'"}\n'
+        for _ in range(4130):f.write(pad)
+    put(c,token(300,22))
+    order([a,b,c])
+    shutil.copytree(root/'nested'/'.codex'/'sessions',root/'steady'/'.codex'/'sessions')
+    aa,bb,cc=(files(root/'steady')/p.name for p in (a,b,c))
+    anchor=bb.stat().st_mtime_ns
+    shutil.copytree(root/'nested'/'.codex'/'sessions',root/'pre'/'.codex'/'sessions')
+    pa,pb,pc=(files(root/'pre')/p.name for p in (a,b,c))
+    preseed=run(root/'pre',old,'adoption control v0.88.3',refresh=True)
+    source,owner,copy=(files(root/'recover')/(n+'.jsonl') for n in ('source','owner','copy'))
+    put(source,meta('source',0,d=day2),token(100,1,day2))
+    outside=[token(100+i*10,3+i,day2) for i in range(1,11)]
+    current=[token(100+i*10,3+i) for i in range(11,17)]
+    fm=meta('fork',2,'source',day2)
+    put(owner,fm,*outside,*current)
+    order([source,owner])
+    run(root/'recover',new,'former owner and parent',refresh=True)
+    put(copy,fm,outside[0])
+    with copy.open('ab') as f:
+        for _ in range(4130):f.write(pad)
+    put(copy,*outside[1:],*current,token(270,42))
+    order([source,owner,copy])
+    recseed=run(root/'recover',new,'overlap and unique tail',refresh=True)
+    x,y,z=(files(root/'switch')/(n+'.jsonl') for n in ('parent','owner','copy'))
+    put(x,meta('parent',0),token(100,1))
+    put(y,meta('child',1,'parent'),*(token(i*10+100,i+3) for i in range(1,17)))
+    order([x,y])
+    run(root/'switch',new,'shared owner',refresh=True)
+    shutil.copyfile(y,z)
+    put(z,token(270,41,day2));order([x,y,z])
+    switch0=run(root/'switch',new,'two copies',refresh=True)
+    former=files(root/'history')/'former.jsonl'
+    put(former,meta('former',0,d=day2),*(token(10*i,i+2,day2) for i in range(1,17)))
+    put(former.parent/'base.jsonl',meta('base',0),token(100,1))
+    history=run(root/'history',old,'history v0.88.3',refresh=True)
+    seed=run(root/'nested',old,'three sessions v0.88.3',refresh=True)
+    seed2=run(root/'steady',old,'fixed middle v0.88.3',refresh=True)
+    assert seed2[0]==seed[0] and seed2[2]==seed[2]
+    assert seed[6]=='51b6e86bcd8ce341' and history[6]==seed[6]
+    assert len(history[3]['former'])==16 and seed[0]==300
+    adopted=run(root/'nested',new,'new parser before next refresh')
+    assert adopted[2]==seed[2] and adopted[4]==seed[4] and adopted[6]!=seed[6]
+    time.sleep(62)
+    owner.unlink()
+    zz=z.with_suffix('.new')
+    put(zz,meta('standalone',0),token(390,5));zz.replace(z)
+    y.unlink()
+    switched=run(root/'switch',new,'narrow reassignment',narrow=True)
+    swopen=run(root/'switch',new,'reassignment reopen')
+    nxt=former.with_suffix('.new')
+    put(nxt,meta('replacement',0),token(390,1))
+    nxt.replace(former)
+    hist1=run(root/'history',new,'replacement today',narrow=True)
+    hist2=run(root/'history',new,'replacement reopen',narrow=True)
+    hist3=run(root/'history',new,'replacement wide')
+    snapshots=[]
+    for phase,n,leaf in [(1,120,303),(2,140,306),(3,170,310)]:
+        if phase>1:time.sleep(62)
+        put(a,token(n,30+phase));put(c,token(leaf,23+phase));order([c,b,a])
+        result=run(root/'nested',new,'touched middle '+str(phase))
+        put(aa,token(n,30+phase));put(cc,token(leaf,23+phase))
+        stamp=anchor-(5-phase)*1_000_000_000
+        os.utime(aa,ns=(stamp,stamp))
+        assert aa.stat().st_mtime_ns < bb.stat().st_mtime_ns == anchor < cc.stat().st_mtime_ns
+        fixed=run(root/'steady',new,'fixed middle '+str(phase))
+        put(pa,token(n,30+phase));put(pc,token(leaf,23+phase));order([pc,pb,pa])
+        bad=run(root/'pre',prerelease,'prerelease '+str(phase))
+        recovered=run(root/'recover',new,'one day survivor '+str(phase),narrow=True)
+        snapshots.append((result,fixed,n+leaf-100))
+    touched_reopen=run(root/'nested',new,'touched immediate reopen')
+    time.sleep(62)
+    readopt=run(root/'pre',new,'unchanged log upgrade')
+    wide=run(root/'recover',new,'survivor wide reopen')
+    same=run(root/'nested',new,'bounded reopen')
+    fixed2=run(root/'steady',new,'fixed middle reopen')
+    shutil.copytree(root/'nested'/'.codex'/'sessions',root/'cold'/'.codex'/'sessions')
+    order([files(root/'cold')/p.name for p in [a,b,c]])
+    cold=run(root/'cold',new,'separate empty store',refresh=True)
+    if readopt[0]!=380 or any(readopt[5]):
+        time.sleep(62)
+        readopt=run(root/'pre',new,'unchanged log upgrade settled')
+    for h in [hist1,hist2,hist3]:
+        print('retained rows byte-identical',h[3].get('former')==history[3].get('former'),'replacement rows',len(h[3].get('replacement',[])))
+    for touched,unchanged,total in snapshots:
+        assert all(s[0]==total and s[4][0]==total and all(n==size and done for n,size,done in s[2].values()) for s in (touched,unchanged))
+    assert all(not any(x[1][5]) for x in snapshots[1:])
+    assert touched_reopen[0]==380 and touched_reopen[4]==cold[4] and touched_reopen[7]==cold[7] and touched_reopen[2]==cold[2]
+    assert all(r[0]==380 and r[4][0]==380 and not any(r[5]) for r in (same,cold,fixed,fixed2))
+    assert all(abs(cold[1]-r[1])<1e-12 and r[2]==cold[2] and r[4]==cold[4] and r[7]==cold[7] for r in (result,same,fixed,fixed2))
+    assert all(h[7]['former']==history[7]['former'] and h[7]['replacement'][1:3]==[390,1] for h in (hist1,hist2,hist3))
+    assert all(h[0]==490 and h[3]['former']==history[3]['former'] and len(h[3]['replacement'])==1 and h[4][0]==650 for h in (hist1,hist2,hist3))
+    assert bad[6]=='1230869f8de4673d' and bad[4][0]==330
+    assert readopt[0]==380 and readopt[4]==cold[4] and readopt[7]==cold[7] and not any(readopt[5])
+    assert recseed[4][0]==270 and recovered[4][0]==wide[4][0]==270 and recovered[0]==wide[0]==70
+    assert len(wide[3]['fork'])==17 and not any(wide[5])
+    assert switch0[4][0]==270 and switch0[0]==260
+    for sw in (switched,swopen):
+        assert sw[0]==490 and sw[4][0:2]==(500,3)
+        print('unique prior-day copy payload identical',sw[3]['child']==switch0[8]['copy.jsonl'])
+        assert len(switch0[8]['copy.jsonl'])==1 and len(switch0[8]['owner.jsonl'])==16
+        assert sw[3]['child']==switch0[8]['copy.jsonl']
+        assert sw[7]['child'][1:4]==[10,1,10]
+        assert sw[7]['standalone'][1:3]==[390,1]
+    print('PASS: cold and upgraded totals agree; former rows intact after narrow replacement and reopen.')
+
