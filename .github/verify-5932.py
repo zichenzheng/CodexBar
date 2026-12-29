@@ -1,0 +1,86 @@
+import json, os, subprocess, sys, sqlite3, tempfile, time, datetime, shutil, hashlib
+from pathlib import Path
+old,new = map(lambda p: Path(p).resolve(), sys.argv[1:])
+today=datetime.datetime.now().astimezone().date()
+day2=today-datetime.timedelta(days=3)
+def ts(n,d=today):return f'{d}T00:00:{n:02d}Z'
+def meta(id,at,parent=None,d=today):
+    m={'id':id,'timestamp':ts(at,d)}
+    if parent: m['forked_from_id']=parent
+    return dict(type='session_meta',timestamp=m['timestamp'],payload=m)
+def token(n,at,d=today):
+    t=dict(input_tokens=n,cached_input_tokens=0,output_tokens=0)
+    return dict(type='event_msg',timestamp=ts(at,d),payload=dict(type='token_count', info=dict(model='gpt-5.4',total_token_usage=t)))
+def put(p,*rows):
+    p.parent.mkdir(exist_ok=True,parents=True)
+    with p.open('a') as f:
+        for row in rows: print(json.dumps(row,separators=(',',':')),file=f)
+def files(home):return home/'.codex'/'sessions'/today.strftime('%Y/%m/%d')
+def order(paths):
+    for i,p in enumerate(paths):
+        when=time.time()-10-i
+        os.utime(p,(when,when))
+def run(home,bin,label,narrow=False,refresh=False):
+    (home/'tmp').mkdir(exist_ok=True,parents=True)
+    env=dict(HOME=str(home),CFFIXED_USER_HOME=str(home),TMPDIR=str(home/'tmp')+'/',CODEX_HOME=str(home/'.codex'),CODEXBAR_DISABLE_KEYCHAIN_ACCESS='1',CODEXBAR_SUPPRESS_TEST_KEYCHAIN_ACCESS='1',TZ='UTC',PATH='/usr/bin:/bin:/usr/sbin:/sbin',LANG='en_US.UTF-8')
+    args=['/usr/bin/sandbox-exec','-p','(version 1)(allow default)(deny network-outbound)(deny network-inbound)',str(bin),'cost','--provider','codex','--provider-native-only','--format','json']
+    args+=['--days','1'] if narrow else ['--period','all']
+    if refresh: args+=['--refresh']
+    r=subprocess.run(args,cwd=home,env=env,text=True,capture_output=True,timeout=240)
+    if r.returncode:
+        print('CLI failed',label,r.returncode,r.stderr[-450:].replace(str(home),'<HOME>'));sys.exit(1)
+    data=json.loads(r.stdout)[0]
+    paths=list((home/'Library').glob('**/cost-usage.sqlite'))
+    assert len(paths)==1, ('isolated store count',len(paths))
+    db=sqlite3.connect(paths[0].as_uri()+'?mode=ro',uri=True)
+    assert db.execute('pragma quick_check').fetchone()[0]=='ok'
+    h=db.execute("select value from meta where key='parser_hash'").fetchone()[0]
+    flags=[json.loads(t[0]).get('catchUpPending') for t in db.execute('select payload from scan_metadata')]
+    total=db.execute('select sum(input_tokens+output_tokens),sum(request_count),sum(standard_input_tokens) from day_aggregates').fetchone()
+    offsets={k:[n,size,done] for k,n,size,done in db.execute('select session_id,parsed_bytes,size,scan_complete from files order by session_id')}
+    ledger={}
+    for id,blob in db.execute('select f.session_id,u.payload from files f join usage_rows u on f.id=u.file_id order by f.session_id,u.row_index'):
+        ledger.setdefault(id,[]).append(hashlib.sha256(blob).hexdigest())
+    db.close()
+    print(json.dumps(dict(passName=label,parser=h,today=data.get('sessionTokens'),USD=data.get('sessionCostUSD'),ledger=total,offsets=offsets,rows={k:len(v) for k,v in ledger.items()},pending=flags,check='ok')),flush=True)
+    return data.get('sessionTokens'),data.get('sessionCostUSD'),offsets,ledger,total,flags,h
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp).resolve()
+    a,b,c=(files(root/'nested')/(n+'.jsonl') for n in ['parent','child','grandchild'])
+    put(a,meta('parent',0),token(100,1))
+    put(b,meta('child',1,'parent'),*(token(i*10+100,i+3) for i in range(1,17)))
+    put(c,meta('grandchild',20,'child'),token(280,21))
+    with c.open('ab') as f:
+        pad=b'{"type":"padding","text":"'+b'x'*65500+b'"}\n'
+        for _ in range(4130):f.write(pad)
+    put(c,token(300,22))
+    order([a,b,c])
+    former=files(root/'history')/'former.jsonl'
+    put(former,meta('former',0,d=day2),*(token(10*i,i+2,day2) for i in range(1,17)))
+    put(former.parent/'base.jsonl',meta('base',0),token(100,1))
+    history=run(root/'history',old,'history v0.88.3',refresh=True)
+    seed=run(root/'nested',old,'three sessions v0.88.3',refresh=True)
+    assert seed[6]=='51b6e86bcd8ce341' and history[6]==seed[6]
+    assert len(history[3]['former'])==16 and seed[0]==300
+    time.sleep(62)
+    nxt=former.with_suffix('.new')
+    put(nxt,meta('replacement',0),token(390,1))
+    nxt.replace(former)
+    hist1=run(root/'history',new,'replacement today',narrow=True)
+    hist2=run(root/'history',new,'replacement reopen',narrow=True)
+    hist3=run(root/'history',new,'replacement wide')
+    for phase,n,leaf in [(1,120,303),(2,140,306),(3,170,310)]:
+        if phase>1:time.sleep(62)
+        put(a,token(n,30+phase));put(c,token(leaf,23+phase));order([c,b,a])
+        result=run(root/'nested',new,'bounded '+str(phase))
+    same=run(root/'nested',new,'bounded reopen')
+    shutil.copytree(root/'nested'/'.codex'/'sessions',root/'cold'/'.codex'/'sessions')
+    order([files(root/'cold')/p.name for p in [a,b,c]])
+    cold=run(root/'cold',new,'separate empty store',refresh=True)
+    for h in [hist1,hist2,hist3]:
+        print('retained rows byte-identical',h[3].get('former')==history[3].get('former'),'replacement rows',len(h[3].get('replacement',[])))
+    assert all(r[0]==380 and r[4][0]==380 and not any(r[5]) for r in (result,same,cold))
+    assert abs(cold[1]-same[1])<1e-12 and result[2]==cold[2]==same[2]
+    assert all(h[0]==490 and h[3]['former']==history[3]['former'] and len(h[3]['replacement'])==1 and h[4][0]==650 for h in (hist1,hist2,hist3))
+    print('PASS: cold and upgraded totals agree; former rows intact after narrow replacement and reopen.')
+

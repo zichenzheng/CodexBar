@@ -1,0 +1,42 @@
+name: CodexBar 5932 offline upgrade check
+on:
+  push:
+    branches: ['verify/codexbar-5932-nested-907e98d9']
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Build the reviewed CLI on the hosted macOS runner
+        run: |
+          set -eu
+          ls -d /Applications/Xcode*.app
+          if [ -d /Applications/Xcode_27.0.app ]; then export DEVELOPER_DIR=/Applications/Xcode_27.0.app/Contents/Developer; fi
+          git rev-parse HEAD^
+          git diff --name-only HEAD^ HEAD
+          swift --version
+          ./Scripts/ci_swift.sh build --product CodexBarCLI --disable-automatic-resolution
+      - name: Fetch the official macOS arm64 CLI and verify release digest
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/old"
+          cd "$RUNNER_TEMP/old"
+          curl -fsSL --retry 3 https://github.com/steipete/CodexBar/releases/download/v0.88.3/CodexBarCLI-v0.88.3-macos-arm64.tar.gz -o cli.tar.gz
+          echo 'ef59216ac0d80fe80bc740e5dcd77941000395349cf2f737c02575c9d2349897  cli.tar.gz' | shasum -a 256 --check
+          tar -xzf cli.tar.gz
+          find . -type f | head
+      - name: Compare isolated SQLite stores using offline CLI processes
+        env:
+          TZ: UTC
+        run: |
+          set -eu
+          old=$(find "$RUNNER_TEMP/old" -type f \( -iname 'codexbarcli' -o -iname 'codexbar' \) | head -1)
+          test -n "$old"
+          python3 -u .github/verify-5932.py "$old" .build/debug/CodexBarCLI
+
